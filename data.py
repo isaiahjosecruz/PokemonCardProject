@@ -1,0 +1,171 @@
+"""Download approved snapshots and build a local Pokémon singles table."""
+
+import argparse
+import csv
+from datetime import date
+from decimal import Decimal
+import json
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import time
+from urllib.request import Request, urlopen
+
+BASE = "https://tcgcsv.com"
+CACHE = Path("downloads")
+FIRST = date(2024, 2, 8)
+USER_AGENT = "CardAdvisor/1.0"
+
+
+def shift(day, months):
+    year, month = divmod(day.year * 12 + day.month - 1 + months, 12)
+    return date(year, month + 1, day.day)
+
+
+def archive(day):
+    return f"prices-{day}.ppmd.7z"
+
+
+def save(path, endpoint):
+    if path.is_file():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(path.name + ".partial")
+    if partial.exists():
+        raise ValueError(f"Previous download incomplete: {partial}")
+    print(f"Fetching {endpoint}", flush=True)
+    request = Request(BASE + endpoint, headers={"User-Agent": USER_AGENT})
+    with partial.open("xb") as file, urlopen(request, timeout=90) as response:
+        while chunk := response.read(1024 * 1024):
+            file.write(chunk)
+    partial.rename(path)
+    time.sleep(0.1)
+
+
+def results(path):
+    with path.open(encoding="utf-8") as file:
+        payload = json.load(file, parse_float=Decimal)
+    if not payload["success"]:
+        raise ValueError(f"Unsuccessful source response: {path}")
+    return payload["results"]
+
+
+def extract(day, group=None):
+    with tempfile.TemporaryDirectory() as directory:
+        pattern = f"{day}/3/{group or '*'}/prices"
+        subprocess.run(
+            ["tar", "-xf", str(CACHE / archive(day)), "-C", directory, pattern],
+            check=True,
+        )
+        for path in sorted((Path(directory) / str(day) / "3").glob("*/prices")):
+            yield path.parent.name, results(path)
+
+
+def catalog(group):
+    return CACHE / "catalog" / f"{group}.json"
+
+
+def fetch_catalog(group=None):
+    save(CACHE / "catalog" / "last-updated.txt", "/last-updated.txt")
+    if group is not None:
+        groups = [group]
+    else:
+        index = CACHE / "catalog" / "groups.json"
+        save(index, "/tcgplayer/3/groups")
+        groups = [item["groupId"] for item in results(index)]
+    for group_id in groups:
+        save(catalog(group_id), f"/tcgplayer/3/{group_id}/products")
+
+
+def snapshots(through):
+    days = []
+    current = FIRST
+    while current <= through:
+        days.append(current)
+        current = shift(current, 3)
+    return days
+
+
+def prices(day, group=None):
+    singles = {}
+    metadata = {}
+    for group_id, records in extract(day, group):
+        if not catalog(group_id).is_file():
+            raise ValueError(f"Missing catalog for historical group {group_id}")
+        for item in results(catalog(group_id)):
+            name = item["name"]
+            fields = {field["name"]: field["value"]
+                      for field in item.get("extendedData", [])}
+            if ((fields.get("Number") or fields.get("Rarity"))
+                    and not re.search(r"\b(code card|online code|card lot)\b", name, re.I)):
+                metadata[item["productId"]] = (name, group_id)
+        for item in records:
+            product_id = item["productId"]
+            value = item["marketPrice"]
+            if product_id in metadata and value is not None and value > 0:
+                key = product_id, item["subTypeName"]
+                if key in singles:
+                    raise ValueError(f"Duplicate price for {key} on {day}")
+                singles[key] = value
+    return singles, metadata
+
+
+def build(days):
+    if len(days) < 3:
+        raise ValueError("At least three quarterly snapshots are required")
+    output = Path("output/cards.csv")
+    output.parent.mkdir(exist_ok=True)
+    past = {}
+    current, names = prices(days[0])
+    next_prices, next_names = prices(days[1])
+    staged_output = output.with_suffix(".partial")
+    with staged_output.open("w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        writer.writerow(["decision_date", "outcome_date", "product_id", "printing",
+                         "card_name", "group_id", "price", "price_3m_before",
+                         "price_6m_after", "up"])
+        for index, day in enumerate(days[:-2]):
+            future, future_names = prices(days[index + 2])
+            for key, price in sorted(current.items()):
+                product_id, printing = key
+                name, group_id = names[product_id]
+                later = future.get(key)
+                up = int(later >= price * Decimal("1.20")) if later is not None else ""
+                writer.writerow([day, days[index + 2], product_id, printing, name,
+                                 group_id, price, past.get(key), later, up])
+            past = current
+            current, names = next_prices, next_names
+            next_prices, next_names = future, future_names
+    staged_output.replace(output)
+    print(output)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["dry-catalog", "dry-check", "fetch", "build"])
+    parser.add_argument("--through", type=date.fromisoformat, default=date(2026, 11, 8))
+    args = parser.parse_args()
+    days = snapshots(args.through)
+    try:
+        if args.command == "dry-catalog":
+            fetch_catalog(3170)
+        elif args.command == "dry-check":
+            records = list(extract(FIRST, 3170))[0][1]
+            singles, names = prices(FIRST, 3170)
+            print(f"Silver Tempest on {FIRST}: {len(records)} archive price records, "
+                  f"{len(singles)} priced single-card printings")
+            for (product_id, printing), value in list(sorted(singles.items()))[:8]:
+                print(f"{product_id} {names[product_id][0]} | {printing} | USD {value}")
+        elif args.command == "fetch":
+            for day in days:
+                save(CACHE / archive(day), f"/archive/tcgplayer/{archive(day)}")
+            fetch_catalog()
+        else:
+            build(days)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"Stopped: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,4 @@
+/downloads/
+/output/
+__pycache__/
+.DS_Store
