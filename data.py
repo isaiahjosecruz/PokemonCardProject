@@ -4,13 +4,15 @@ import argparse
 import csv
 from datetime import date
 from decimal import Decimal
+from functools import lru_cache
 import json
 from pathlib import Path
 import re
-import subprocess
 import tempfile
 import time
 from urllib.request import Request, urlopen
+
+import py7zr
 
 BASE = "https://tcgcsv.com"
 CACHE = Path("downloads")
@@ -51,14 +53,21 @@ def results(path):
     return payload["results"]
 
 
+def price_members(source, day, group=None):
+    group_pattern = re.escape(str(group)) if group is not None else r"\d+"
+    pattern = re.compile(rf"{day}/3/({group_pattern})/prices")
+    return [name for name in source.getnames() if pattern.fullmatch(name)]
+
+
 def extract(day, group=None):
     with tempfile.TemporaryDirectory() as directory:
-        pattern = f"{day}/3/{group or '*'}/prices"
-        subprocess.run(
-            ["tar", "-xf", str(CACHE / archive(day)), "-C", directory, pattern],
-            check=True,
-        )
-        for path in sorted((Path(directory) / str(day) / "3").glob("*/prices")):
+        with py7zr.SevenZipFile(CACHE / archive(day)) as source:
+            members = price_members(source, day, group)
+            if not members:
+                raise ValueError(f"No Pokémon price files in {archive(day)}")
+            source.extract(path=directory, targets=members)
+        for name in sorted(members):
+            path = Path(directory) / name
             yield path.parent.name, results(path)
 
 
@@ -66,15 +75,9 @@ def catalog(group):
     return CACHE / "catalog" / f"{group}.json"
 
 
-def fetch_catalog(group=None):
+def fetch_catalog(groups):
     save(CACHE / "catalog" / "last-updated.txt", "/last-updated.txt")
-    if group is not None:
-        groups = [group]
-    else:
-        index = CACHE / "catalog" / "groups.json"
-        save(index, "/tcgplayer/3/groups")
-        groups = [item["groupId"] for item in results(index)]
-    for group_id in groups:
+    for group_id in sorted(groups):
         save(catalog(group_id), f"/tcgplayer/3/{group_id}/products")
 
 
@@ -87,23 +90,33 @@ def snapshots(through):
     return days
 
 
-def prices(day, group=None):
+@lru_cache(maxsize=None)
+def catalog_singles(group):
+    singles = {}
+    for item in results(catalog(group)):
+        name = item["name"]
+        fields = {field["name"]: field["value"]
+                  for field in item.get("extendedData", [])}
+        if ((fields.get("Number") or fields.get("Rarity"))
+                and not re.search(r"\b(code card|online code|card lot)\b", name, re.I)):
+            singles[item["productId"]] = (name, group)
+    return singles
+
+
+def prices(day, group=None, require_catalog=True):
     singles = {}
     metadata = {}
     for group_id, records in extract(day, group):
         if not catalog(group_id).is_file():
-            raise ValueError(f"Missing catalog for historical group {group_id}")
-        for item in results(catalog(group_id)):
-            name = item["name"]
-            fields = {field["name"]: field["value"]
-                      for field in item.get("extendedData", [])}
-            if ((fields.get("Number") or fields.get("Rarity"))
-                    and not re.search(r"\b(code card|online code|card lot)\b", name, re.I)):
-                metadata[item["productId"]] = (name, group_id)
+            if require_catalog:
+                raise ValueError(f"Missing catalog for historical group {group_id}")
+            continue
+        group_singles = catalog_singles(group_id)
+        metadata.update(group_singles)
         for item in records:
             product_id = item["productId"]
             value = item["marketPrice"]
-            if product_id in metadata and value is not None and value > 0:
+            if product_id in group_singles and value is not None and value > 0:
                 key = product_id, item["subTypeName"]
                 if key in singles:
                     raise ValueError(f"Duplicate price for {key} on {day}")
@@ -118,7 +131,7 @@ def build(days):
     output.parent.mkdir(exist_ok=True)
     past = {}
     current, names = prices(days[0])
-    next_prices, next_names = prices(days[1])
+    next_prices, next_names = prices(days[1], require_catalog=len(days) > 3)
     staged_output = output.with_suffix(".partial")
     with staged_output.open("w", newline="", encoding="utf-8") as file:
         writer = csv.writer(file)
@@ -126,7 +139,7 @@ def build(days):
                          "card_name", "group_id", "price", "price_3m_before",
                          "price_6m_after", "up"])
         for index, day in enumerate(days[:-2]):
-            future, future_names = prices(days[index + 2])
+            future, future_names = prices(days[index + 2], require_catalog=index + 2 < len(days) - 2)
             for key, price in sorted(current.items()):
                 product_id, printing = key
                 name, group_id = names[product_id]
@@ -143,13 +156,14 @@ def build(days):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["dry-catalog", "dry-check", "fetch", "build"])
+    parser.add_argument("command", choices=["dry-fetch", "dry-check", "fetch", "build"])
     parser.add_argument("--through", type=date.fromisoformat, default=date(2026, 11, 8))
     args = parser.parse_args()
     days = snapshots(args.through)
     try:
-        if args.command == "dry-catalog":
-            fetch_catalog(3170)
+        if args.command == "dry-fetch":
+            save(CACHE / archive(FIRST), f"/archive/tcgplayer/{archive(FIRST)}")
+            fetch_catalog({3170})
         elif args.command == "dry-check":
             records = list(extract(FIRST, 3170))[0][1]
             singles, names = prices(FIRST, 3170)
@@ -160,10 +174,14 @@ def main():
         elif args.command == "fetch":
             for day in days:
                 save(CACHE / archive(day), f"/archive/tcgplayer/{archive(day)}")
-            fetch_catalog()
+            groups = set()
+            for day in days[:-2]:
+                with py7zr.SevenZipFile(CACHE / archive(day)) as source:
+                    groups.update(name.split("/")[2] for name in price_members(source, day))
+            fetch_catalog(groups)
         else:
             build(days)
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, py7zr.exceptions.ArchiveError) as error:
         parser.exit(1, f"Stopped: {error}\n")
 
 
