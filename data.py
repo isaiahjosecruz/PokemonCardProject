@@ -41,6 +41,9 @@ def save(path, endpoint):
     with partial.open("xb") as file, urlopen(request, timeout=90) as response:
         while chunk := response.read(1024 * 1024):
             file.write(chunk)
+        expected = response.headers.get("Content-Length")
+        if expected is not None and file.tell() != int(expected):
+            raise ValueError(f"Incomplete download: {endpoint}")
     partial.rename(path)
     time.sleep(0.1)
 
@@ -115,8 +118,11 @@ def prices(day, group=None, require_catalog=True):
         metadata.update(group_singles)
         for item in records:
             product_id = item["productId"]
-            value = item["marketPrice"]
-            if product_id in group_singles and value is not None and value > 0:
+            raw_price = item["marketPrice"]
+            if product_id not in group_singles or raw_price is None:
+                continue
+            value = Decimal(raw_price)
+            if value.is_finite() and value > 0:
                 key = product_id, item["subTypeName"]
                 if key in singles:
                     raise ValueError(f"Duplicate price for {key} on {day}")
