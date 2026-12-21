@@ -19,27 +19,17 @@ X = Variable("x")
 NODES = ("price_at_least_20", "rising")
 
 RULES = (
-    Rule(atom("price_at_least_20", X), (atom("price_bin", X, "20_to_under_200"),)),
-    Rule(atom("price_at_least_20", X), (atom("price_bin", X, "exactly_200"),)),
-    Rule(atom("price_at_least_20", X), (atom("price_bin", X, "over_200"),)),
+    Rule(atom("price_at_least_20", X), (atom("price_bin", X, "at_least_20"),)),
+    Rule(atom("price_under_20", X), (atom("price_bin", X, "under_20"),)),
     Rule(atom("rising", X), (atom("trend_bin", X, "rising"),)),
-    Rule(atom("Abnormal", X, "Buy"), (atom("price_bin", X, "over_200"),)),
     Rule(atom("permitted", X, "Pass"), (atom("single", X),)),
+    Rule(atom("permitted", X, "Buy"), (atom("single", X),)),
 )
-# Rule 7 is a default. Its negative guard is checked after rules 1–6 close.
-BUY_DEFAULT = Rule(atom("permitted", X, "Buy"), (atom("single", X),))
 
 
 def evidence(price, previous):
     """Bin raw prices before constructing any logical facts."""
-    if price < 20:
-        band = "under_20"
-    elif price < 200:
-        band = "20_to_under_200"
-    elif price == 200:
-        band = "exactly_200"
-    else:
-        band = "over_200"
+    band = "under_20" if price < 20 else "at_least_20"
     if previous is None:
         return band, "missing"
     if price < previous * Decimal("0.90"):
@@ -60,10 +50,7 @@ def reason(features, subject):
     facts = [atom("single", subject), atom("price_bin", subject, band)]
     if trend is not None:
         facts.append(atom("trend_bin", subject, trend))
-    initial = closure(facts, RULES)
-    if atom("Abnormal", subject, "Buy") in initial:
-        return initial
-    return closure(facts, RULES + (BUY_DEFAULT,))
+    return closure(facts, RULES)
 
 
 def node_values(proofs, subject):

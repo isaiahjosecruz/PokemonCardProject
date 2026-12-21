@@ -26,12 +26,12 @@ class AdvisorTests(unittest.TestCase):
         self.assertEqual(len(proofs), 12)
 
     def test_permissions(self):
-        for price, buy_allowed in (("199.99", True), ("200", True), ("200.01", False)):
+        for price in ("19.99", "200", "200.01", "1584.56"):
             proofs = reason(evidence(Decimal(price), None), "single")
-            self.assertEqual(atom("permitted", "single", "Buy") in proofs, buy_allowed)
-            self.assertEqual(atom("Abnormal", "single", "Buy") in proofs, not buy_allowed)
+            self.assertIn(atom("permitted", "single", "Buy"), proofs)
             self.assertIn(atom("permitted", "single", "Pass"), proofs)
-            self.assertEqual(decide(1.0, proofs, "single"), "Buy" if buy_allowed else "Pass")
+            self.assertEqual(decide(1.0, proofs, "single"), "Buy")
+            self.assertEqual(decide(0.5, proofs, "single"), "Pass")
 
     def test_split_purges_training_rows_with_late_outcomes(self):
         days = ["2024-02-08", "2024-05-08", "2024-08-08", "2024-11-08",
@@ -139,3 +139,11 @@ def test_evidence_table_keeps_all_rows_and_uses_future_only_for_up(tmp_path):
         k: v for k, v in second.items() if k != "up"
     }
     assert "price_6m_after" not in first and len(path.read_text().splitlines()) == 3
+
+
+def test_example_budget_is_strict_and_independent_of_permissions():
+    from advisor import example
+
+    row = dict(decision_date="2026-05-08", price="200", price_3m_before="190")
+    with pytest.raises(ValueError, match="No eligible example"):
+        example([row], None)

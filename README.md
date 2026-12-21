@@ -60,19 +60,23 @@ The data build writes `output/cards.csv`. The advisor derives the Boolean eviden
 `single(x)` comes from the filtered card table. `price_bin` and `trend_bin` carry symbols derived from entry market price and the ratio to the three-month price. The notebook explains the bins and shows the worked derivation.
 
 ```text
-price_bin(x, 20_to_under_200)  → price_at_least_20(x)
-price_bin(x, exactly_200)     → price_at_least_20(x)
-price_bin(x, over_200)        → price_at_least_20(x)
-trend_bin(x, rising)         → rising(x)
-price_bin(x, over_200)        → Abnormal(x, Buy)
-single(x)                    → permitted(x, Pass)
-single(x), not Abnormal(x, Buy) → permitted(x, Buy) [default]
+price_bin(x, at_least_20) → price_at_least_20(x)
+price_bin(x, under_20)    → price_under_20(x)
+trend_bin(x, rising)      → rising(x)
+single(x)                 → permitted(x, Pass)
+single(x)                 → permitted(x, Buy)
 ```
 
-The positive clauses close first. The default then permits Buy for a single when the Buy exception is absent. Exactly $200 is within budget. Pass is available on every card row. The unifier follows [AIMA Figure 9.1](https://aima.eecs.berkeley.edu/4th-ed/pdfs/newchap09.pdf#page=7), and the positive clauses use fixed-point forward chaining as in [Figure 9.3](https://aima.cs.berkeley.edu/~russell/aima/global-algorithms.pdf#page=24).
+Both actions are permitted for every single, regardless of price. The unifier follows [AIMA Figure 9.1](https://aima.eecs.berkeley.edu/4th-ed/pdfs/newchap09.pdf#page=7), and the positive clauses use fixed-point forward chaining as in [Figure 9.3](https://aima.cs.berkeley.edu/~russell/aima/global-algorithms.pdf#page=24).
 
 ## Bayesian network and decision policy
 
 The binary Up node is the parent of the Boolean `price_at_least_20` and `rising` nodes. The network learns the prior and the conditional tables from the earlier labeled evidence rows with add-one smoothing. An evidence category counts as False when the rules do not derive it. A deliberately withheld node is unobserved during inference. Buy requires permission and a posterior above 0.5. Otherwise the action is Pass.
 
 Downloads and generated tables are excluded from Git. GitHub Actions runs pytest and the offline self-check on every push.
+
+## Interpreting the example
+
+The example selector takes the latest test date, requires a prior quote and an entry price from $20 up to but excluding $200, then picks the printing closest to $75. This represents a mid-budget purchase with a price history to inspect. Neither the future price nor the outcome determines the ranking. The budget applies only to the worked example. The command line uses the observed trend, while the notebook withholds it and uses a $1 floor.
+
+The 0.5 decision threshold assumes equal costs for a missed Up and a mistaken Buy. On the November 2026 snapshot build, the command line passed on all 81,014 labeled holdout rows. Of those, 44,918 reached Up. Treat this as a conservative baseline. Changing the threshold after seeing those results would require a fresh future test.
